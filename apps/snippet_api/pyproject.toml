@@ -1,0 +1,23 @@
+[project]
+name = "snippet-api"
+version = "0.1.0"
+description = "HTTP API for snippet search, resolve, add, and delete"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.118.0,<1",
+  "orjson>=3.11.3,<4",
+  "snippet-tool",
+  "sts-contracts",
+  "sts-shared",
+  "uvicorn>=0.37.0,<1",
+]
+
+[project.scripts]
+snippet-api = "snippet_api.main:main"
+
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/snippet_api"]

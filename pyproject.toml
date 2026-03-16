@@ -1,0 +1,53 @@
+[project]
+name = "simple-text-search"
+version = "0.1.0"
+description = "Local snippet search workspace"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "mypy>=1.18.2,<2",
+  "pytest>=8.4.2,<9",
+  "ruff>=0.13.2,<0.14",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = [
+  "apps/snippet_api",
+  "apps/snippet_tool",
+  "packages/contracts",
+  "packages/shared",
+]
+
+[tool.uv.sources]
+snippet-tool = { workspace = true }
+sts-contracts = { workspace = true }
+sts-shared = { workspace = true }
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["apps", "packages", "tests"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "RUF", "UP"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+packages = ["snippet_api", "snippet_tool", "sts_contracts", "sts_shared"]
+mypy_path = [
+  "apps/snippet_api/src",
+  "apps/snippet_tool/src",
+  "packages/contracts/src",
+  "packages/shared/src",
+]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]

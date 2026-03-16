@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PKG_DIR="$ROOT/apps/snippet_picker_macos"
+BIN="$PKG_DIR/.build/release/snippet-picker"
+ENV_FILE="$ROOT/.env"
+
+export STS_REPO_ROOT="$ROOT"
+
+if [[ -f "$ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+fi
+
+snippet_api_port="${SNIPPET_API_PORT:-8765}"
+export STS_API_BASE_URL="${STS_API_BASE_URL:-http://127.0.0.1:${snippet_api_port}}"
+
+needs_build=0
+if [[ ! -x "$BIN" ]]; then
+  needs_build=1
+elif [[ "$PKG_DIR/Package.swift" -nt "$BIN" ]]; then
+  needs_build=1
+elif find "$PKG_DIR/Sources/SnippetPicker" -type f -name '*.swift' -newer "$BIN" -print -quit | grep -q .; then
+  needs_build=1
+fi
+
+if [[ "$needs_build" -eq 1 ]]; then
+  /usr/bin/swift build --package-path "$PKG_DIR" -c release >/dev/null
+fi
+
+# GOTCHA: Launching as a child of an interactive shell can leave keyboard focus
+# in that shell. Background+disown avoids the shell owning foreground interaction.
+if [[ "${1-}" == "--smoke-test" ]]; then
+  (cd "$ROOT" && ./scripts/up-if-down >/dev/null)
+  exec "$BIN" "$@"
+fi
+
+"$BIN" "$@" </dev/null >/tmp/snippet-picker.out 2>/tmp/snippet-picker.err &
+disown || true

@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENV_FILE="$ROOT/.env"
+
+if [[ ! -f "$ENV_FILE" ]]; then
+  cp "$ROOT/.env.example" "$ENV_FILE"
+fi
+
+# shellcheck disable=SC1090
+set -a
+source "$ENV_FILE"
+set +a
+
+MODEL_RUNNER_PORT="${MODEL_RUNNER_PORT:-12434}"
+MODEL_RUNNER_BASE_URL="${MODEL_RUNNER_BASE_URL:-http://localhost:${MODEL_RUNNER_PORT}/engines/v1}"
+EMBEDDING_MODEL="${EMBEDDING_MODEL:-ai/embeddinggemma}"
+REDIS_SERVICE="redis"
+INDEX_NAME="idx:smoke"
+KEY_1="snippet:smoke:1"
+KEY_2="snippet:smoke:2"
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Missing required command: $1" >&2
+    exit 1
+  }
+}
+
+wait_for() {
+  local cmd="$1"
+  local attempts="${2:-30}"
+  local i
+  for i in $(seq 1 "$attempts"); do
+    if eval "$cmd" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+redis_cli() {
+  (cd "$ROOT" && docker compose exec -T "$REDIS_SERVICE" redis-cli "$@")
+}
+
+redis_cli_stdin() {
+  (cd "$ROOT" && docker compose exec -T "$REDIS_SERVICE" redis-cli -x "$@")
+}
+
+embed() {
+  local text="$1"
+  curl -fsS "${MODEL_RUNNER_BASE_URL}/embeddings" \
+    -H "Content-Type: application/json" \
+    -d "{\"model\":\"${EMBEDDING_MODEL}\",\"input\":\"${text}\"}"
+}
+
+to_dim() {
+  python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))'
+}
+
+to_blob() {
+  python3 -c 'import json,struct,sys; v=json.load(sys.stdin)["data"][0]["embedding"]; sys.stdout.buffer.write(struct.pack("<%sf" % len(v), *v))'
+}
+
+cleanup() {
+  redis_cli FT.DROPINDEX "$INDEX_NAME" DD >/dev/null 2>&1 || true
+  redis_cli DEL "$KEY_1" "$KEY_2" >/dev/null 2>&1 || true
+}
+
+main() {
+  local doc1
+  local doc2
+  local query
+  local dim
+  local knn_out
+  local hybrid_out
+
+  require docker
+  require curl
+  require python3
+
+  docker info >/dev/null
+  docker compose version >/dev/null
+
+  docker desktop enable model-runner --tcp="${MODEL_RUNNER_PORT}" >/dev/null
+  wait_for "curl -fsS '${MODEL_RUNNER_BASE_URL}/models'" 30 || {
+    echo "Model Runner API is not reachable at ${MODEL_RUNNER_BASE_URL}" >&2
+    exit 1
+  }
+
+  if ! docker model list | awk 'NR>1 {print $1}' | grep -Fxq "$EMBEDDING_MODEL"; then
+    docker model pull "$EMBEDDING_MODEL"
+  fi
+
+  (cd "$ROOT" && docker compose up -d "$REDIS_SERVICE") >/dev/null
+  wait_for "redis_cli PING" 30 || {
+    echo "Redis did not become ready." >&2
+    exit 1
+  }
+
+  trap cleanup EXIT
+  cleanup
+
+  doc1="$(embed "hello world snippet")"
+  doc2="$(embed "redis vector search snippet")"
+  query="$(embed "hello world snippet")"
+  dim="$(printf '%s' "$doc1" | to_dim)"
+
+  redis_cli FT.CONFIG SET DEFAULT_DIALECT 2 >/dev/null
+  # GOTCHA: Redis 8.4.2 + `redis-cli -x` can reject inline DIALECT on KNN calls.
+  # Setting DEFAULT_DIALECT once avoids flaky smoke failures.
+  redis_cli FT.CREATE "$INDEX_NAME" ON HASH PREFIX 1 "snippet:smoke:" SCHEMA \
+    text TEXT \
+    embedding VECTOR FLAT 6 TYPE FLOAT32 DIM "$dim" DISTANCE_METRIC COSINE >/dev/null
+
+  redis_cli HSET "$KEY_1" text "hello world snippet" >/dev/null
+  printf '%s' "$doc1" | to_blob | redis_cli_stdin HSET "$KEY_1" embedding >/dev/null
+
+  redis_cli HSET "$KEY_2" text "redis vector search snippet" >/dev/null
+  printf '%s' "$doc2" | to_blob | redis_cli_stdin HSET "$KEY_2" embedding >/dev/null
+
+  knn_out="$(
+    printf '%s' "$query" | to_blob | redis_cli_stdin FT.SEARCH "$INDEX_NAME" '*=>[KNN 2 @embedding $BLOB]' \
+      SORTBY __embedding_score \
+      RETURN 1 text \
+      PARAMS 2 BLOB
+  )"
+
+  if ! grep -q "$KEY_1" <<<"$knn_out"; then
+    echo "KNN verification failed." >&2
+    exit 1
+  fi
+
+  hybrid_out="$(
+    printf '%s' "$query" | to_blob | redis_cli_stdin FT.HYBRID "$INDEX_NAME" \
+      SEARCH "hello" \
+      VSIM @embedding '$BLOB' KNN 2 K 2 \
+      LIMIT 0 2 \
+      LOAD 1 @text \
+      PARAMS 2 BLOB
+  )"
+
+  if ! grep -q "total_results" <<<"$hybrid_out"; then
+    echo "Hybrid verification failed." >&2
+    exit 1
+  fi
+
+  echo "Ready: Redis + local embeddings + hybrid smoke passed."
+}
+
+main "$@"

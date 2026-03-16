@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENV_FILE="$ROOT/.env"
+STARTUP_PROBE_QUERY="__startup_probe__"
+REDIS_SERVICE="redis"
+SNIPPET_API_HOST="127.0.0.1"
+SNIPPET_API_LOG_FILE="$ROOT/.tmp/snippet-api.log"
+SNIPPET_API_COMPAT_MARKER="snippet-api/v1"
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "Missing required command: $1" >&2
+    exit 1
+  }
+}
+
+ensure_env_file() {
+  if [[ ! -f "$ENV_FILE" ]]; then
+    cp "$ROOT/.env.example" "$ENV_FILE"
+  fi
+}
+
+wait_for() {
+  local cmd="$1"
+  local attempts="${2:-30}"
+  local i
+  for i in $(seq 1 "$attempts"); do
+    if eval "$cmd" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+redis_cli() {
+  (cd "$ROOT" && docker compose exec -T "$REDIS_SERVICE" redis-cli "$@")
+}
+
+snippet_api_url() {
+  local port="${SNIPPET_API_PORT:-8765}"
+  printf 'http://%s:%s' "$SNIPPET_API_HOST" "$port"
+}
+
+snippet_api_is_healthy() {
+  local api_url
+  api_url="$(snippet_api_url)"
+  curl -fsS "${api_url}/health" >/dev/null 2>&1
+}
+
+snippet_api_is_compatible() {
+  local api_url
+  api_url="$(snippet_api_url)"
+  curl -fsS "${api_url}/compat" | grep -Fq "\"compatibility\":\"${SNIPPET_API_COMPAT_MARKER}\""
+}
+
+stop_snippet_api() {
+  local port="${SNIPPET_API_PORT:-8765}"
+  if command -v lsof >/dev/null 2>&1; then
+    local pids
+    pids="$(lsof -ti tcp:"${port}" 2>/dev/null || true)"
+    if [[ -n "$pids" ]]; then
+      kill $pids >/dev/null 2>&1 || true
+      sleep 1
+    fi
+    return
+  fi
+
+  pkill -f "uv run snippet-api" >/dev/null 2>&1 || true
+  sleep 1
+}
+
+ensure_snippet_api() {
+  mkdir -p "$ROOT/.tmp"
+
+  if snippet_api_is_healthy && snippet_api_is_compatible; then
+    return 0
+  fi
+
+  if snippet_api_is_healthy && ! snippet_api_is_compatible; then
+    # GOTCHA: health-only checks can leave stale API daemons running after a deploy.
+    # If the compatibility marker changes, restart the daemon before launching current build.
+    stop_snippet_api
+  fi
+
+  (
+    cd "$ROOT"
+    nohup uv run snippet-api >"$SNIPPET_API_LOG_FILE" 2>&1 < /dev/null &
+    local api_pid="$!"
+    disown "$api_pid" 2>/dev/null || true
+  )
+
+  wait_for "snippet_api_is_healthy && snippet_api_is_compatible" 60 || {
+    echo "Snippet API did not become ready at $(snippet_api_url)." >&2
+    if [[ -f "$SNIPPET_API_LOG_FILE" ]]; then
+      tail -n 80 "$SNIPPET_API_LOG_FILE" >&2 || true
+    fi
+    exit 1
+  }
+}
+
+ensure_runtime() {
+  (cd "$ROOT" && uv sync --all-packages >/dev/null)
+}
+
+ensure_services() {
+  # shellcheck disable=SC1090
+  set -a
+  source "$ENV_FILE"
+  set +a
+
+  local model_runner_port="${MODEL_RUNNER_PORT:-12434}"
+  local model_runner_base_url="${MODEL_RUNNER_BASE_URL:-http://localhost:${model_runner_port}/engines/v1}"
+  local embedding_model="${EMBEDDING_MODEL:-ai/embeddinggemma}"
+
+  docker info >/dev/null
+  docker compose version >/dev/null
+
+  docker desktop enable model-runner --tcp="${model_runner_port}" >/dev/null
+  wait_for "curl -fsS '${model_runner_base_url}/models'" 30 || {
+    echo "Model Runner API is not reachable at ${model_runner_base_url}" >&2
+    exit 1
+  }
+
+  if ! docker model list | awk 'NR>1 {print $1}' | grep -Fxq "$embedding_model"; then
+    docker model pull "$embedding_model"
+  fi
+
+  (cd "$ROOT" && docker compose up -d "$REDIS_SERVICE") >/dev/null
+  wait_for "redis_cli PING" 30 || {
+    echo "Redis did not become ready." >&2
+    exit 1
+  }
+
+  ensure_snippet_api
+}
+
+probe_backend() {
+  local api_url
+  api_url="$(snippet_api_url)"
+  curl -fsS "${api_url}/search" \
+    -H "Content-Type: application/json" \
+    -d "{\"query\":\"${STARTUP_PROBE_QUERY}\",\"limit\":1}" >/dev/null
+}
+
+main() {
+  require uv
+  require docker
+  require curl
+  ensure_env_file
+  ensure_runtime
+  ensure_services
+  probe_backend
+  echo "Ready: snippet API + Redis + embedding backend are available."
+}
+
+main "$@"

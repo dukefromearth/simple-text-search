@@ -1,0 +1,13 @@
+[project]
+name = "sts-contracts"
+version = "0.1.0"
+description = "Shared search/resolve contracts"
+requires-python = ">=3.12"
+dependencies = ["pydantic>=2.11.9,<3"]
+
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sts_contracts"]

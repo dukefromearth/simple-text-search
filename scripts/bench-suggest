@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENV_FILE="$ROOT/.env"
+
+if [[ -f "$ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+fi
+
+port="${SNIPPET_API_PORT:-8765}"
+api_base_url="${STS_API_BASE_URL:-http://127.0.0.1:${port}}"
+query="${1:-picker}"
+samples="${SAMPLES:-50}"
+warmup="${WARMUP:-5}"
+target_p95_ms="${TARGET_P95_MS:-50}"
+
+cd "$ROOT"
+uv run python - "$api_base_url" "$query" "$samples" "$warmup" "$target_p95_ms" <<'PY'
+from __future__ import annotations
+
+import json
+import statistics
+import sys
+import time
+import urllib.error
+import urllib.request
+
+api_base_url, query, samples_raw, warmup_raw, target_raw = sys.argv[1:6]
+samples = int(samples_raw)
+warmup = int(warmup_raw)
+target = float(target_raw)
+url = f"{api_base_url.rstrip('/')}/suggest"
+body = json.dumps({"query": query, "limit": 20}).encode("utf-8")
+headers = {"Content-Type": "application/json"}
+
+
+def call_once() -> None:
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(request, timeout=5) as response:
+        if response.status < 200 or response.status >= 300:
+            raise RuntimeError(f"Unexpected HTTP status: {response.status}")
+        response.read()
+
+
+for _ in range(warmup):
+    call_once()
+
+latencies: list[float] = []
+for _ in range(samples):
+    start = time.perf_counter()
+    call_once()
+    latencies.append((time.perf_counter() - start) * 1000.0)
+
+latencies.sort()
+p50 = statistics.median(latencies)
+p95_index = max(0, int(len(latencies) * 0.95) - 1)
+p95 = latencies[p95_index]
+print(f"/suggest latency for query='{query}' samples={samples}: p50={p50:.2f}ms p95={p95:.2f}ms")
+
+if p95 > target:
+    print(f"FAIL: p95 {p95:.2f}ms exceeds target {target:.2f}ms", file=sys.stderr)
+    sys.exit(1)
+
+print("PASS")
+PY
